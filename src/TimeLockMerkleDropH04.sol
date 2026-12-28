@@ -6,7 +6,8 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
 import {BitMaps} from "@openzeppelin/contracts/utils/structs/BitMaps.sol";
 
 /// @notice Hour 04 of the cee.wtf Secret Santa drop. Claims record participation and pay nothing.
-/// @dev The supplied leaf is opaque. Verification does not bind it to an index or caller.
+/// @dev The supplied leaf is opaque. Each leaf records one claim, but verification does not bind it to an
+/// index or caller.
 contract TimeLockMerkleDropH04 is ReentrancyGuard {
     using BitMaps for BitMaps.BitMap;
 
@@ -23,6 +24,7 @@ contract TimeLockMerkleDropH04 is ReentrancyGuard {
 
     BitMaps.BitMap private _claimed;
     mapping(uint256 index => Claim) private _records;
+    mapping(bytes32 leaf => bool) private _leafUsed;
 
     error NotYetUnlocked();
     error DropExpired();
@@ -64,26 +66,34 @@ contract TimeLockMerkleDropH04 is ReentrancyGuard {
         return _claimed.get(index);
     }
 
+    /// @notice Whether this leaf has already recorded its one claim.
+    function isLeafUsed(bytes32 leaf) public view returns (bool) {
+        return _leafUsed[leaf];
+    }
+
     function claimRecord(uint256 index) external view returns (address claimant, bytes32 leaf, uint64 claimedAt) {
         Claim storage record = _records[index];
         return (record.claimant, record.leaf, record.claimedAt);
     }
 
     /// @dev As with any raw MerkleProof.verify call, the root itself verifies with an empty proof.
+    /// claim() does not accept that input: it requires at least one sibling.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
 
-    /// @notice The first successful caller for each index is recorded permanently.
+    /// @notice The first successful caller for each index is recorded permanently, once per leaf.
+    /// @dev A zero-length proof only passes for the public root, so it proves no membership and is rejected.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
-        if (isClaimed(index)) revert AlreadyClaimed();
-        if (!verifyLeaf(leaf, proof)) revert InvalidProof();
+        if (isClaimed(index) || isLeafUsed(leaf)) revert AlreadyClaimed();
+        if (proof.length == 0 || !verifyLeaf(leaf, proof)) revert InvalidProof();
 
         // The expiry check bounds the timestamp below EXPIRES_AT, a uint64.
         uint64 claimedAt = uint64(block.timestamp);
         _claimed.set(index);
+        _leafUsed[leaf] = true;
         _records[index] = Claim({claimant: msg.sender, claimedAt: claimedAt, leaf: leaf});
         emit DropClaimed(DROP_HOUR, index, msg.sender, leaf, claimedAt);
     }

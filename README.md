@@ -2,13 +2,26 @@
 
 Hour 04 of 24 in cee.wtf’s Secret Santa (#simsanta) hourly drop, *Apollonian Gasket: Curvature (-1, 2, 2, 3) Flips Without Breaking*.
 
-This Sepolia contract records the first successful claim for each index. It issues no token, pays no rewards and charges no fee. Callers pay network gas. `symbol()` returns `TLMD04` and `totalSupply()` always returns zero. There is no pause, proxy, upgrade, mint or token recovery path.
+This Sepolia contract records the first successful claim for each index, and at most one claim for each leaf. It issues no token, pays no rewards and charges no fee. Callers pay network gas. `symbol()` returns `TLMD04` and `totalSupply()` always returns zero. There is no pause, proxy, upgrade, mint or token recovery path.
 
 ## What a claim proves
 
-**Anyone can consume any unused index while the window is open.** The requested `verifyLeaf(leaf, proof)` passes the supplied `bytes32` unchanged to OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`. This folds sorted pairs with Keccak-256. With no siblings, the result is the supplied leaf, so the public root itself verifies with an empty proof.
+A recorded claim proves that its sender presented a `bytes32` value that hashes up to `MERKLE_ROOT` through at least one sibling, and that this value had not recorded a claim before. It proves nothing more.
 
-Neither the caller nor the index is checked against the leaf. Proofs can be reused across indices and transactions can be front-run. The record identifies the first successful sender only. Do not rely on it for eligibility, identity or payouts. If the event requires exclusive assignments, resolve that requirement before launch. The fixed contract cannot enforce them later.
+`verifyLeaf(leaf, proof)` is the requested raw view. It passes the supplied value unchanged to OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`, which folds sorted pairs with Keccak-256. With no siblings the result is the supplied value, so the view returns `true` for the public root and an empty proof. `claim` adds two rules on top of that view.
+
+- **A proof needs at least one sibling.** `claim` reverts `InvalidProof()` for a zero-length proof. Otherwise anyone could claim any index with the public root alone. A tree with a single leaf therefore cannot be claimed: its only leaf is the root.
+- **A leaf records one claim.** Once a leaf has been accepted, `claim` reverts `AlreadyClaimed()` for that leaf at every index and from every sender. `isLeafUsed(leaf)` reports it. One observed proof cannot fill further indices.
+
+### Limits that remain, for the requester to accept or change before launch
+
+The brief fixes the root but not how a leaf is built, so the contract cannot recompute a leaf from the index and the caller. These follow from that and are not enforced on chain.
+
+- **The first sender wins.** A leaf is not tied to an address. Anyone who sees a pending claim can submit the same leaf and proof first. They become the recorded claimant, and the leaf and that index are then used for good, so the member's own transaction reverts `AlreadyClaimed()` and cannot be repeated at another index.
+- **The index is the caller's choice.** A leaf is not tied to an index. A valid leaf can be recorded at any unused index, including one meant for another member, who must then use a different index.
+- **An inner node of the tree passes as a leaf.** It verifies with a shorter proof and is a different value from the leaves below it, so each inner node below the root can also record one claim. Records are bounded by the number of nodes in the tree, not the number of leaves.
+
+If leaves commit to `(index, account)`, an off-chain reader can discard records whose claimant or index does not match the leaf it knows, but the contract cannot stop a copied claim from using up a member's leaf. Closing that needs the exact leaf encoding, so that `claim` can rebuild the leaf from `index` and `msg.sender`. That is a change to the source before launch. The deployed contract has no setter and cannot be upgraded. Do not rely on the records alone for identity or payouts.
 
 ## Deployment parameters
 
@@ -35,14 +48,14 @@ The launch owner is fixed in source because the factory supplies no constructor 
 | --- | --- |
 | Earlier than unlock | `NotYetUnlocked()` |
 | At or after expiry | `DropExpired()` |
-| Index already recorded | `AlreadyClaimed()` |
-| Invalid proof | `InvalidProof()` |
+| Index already recorded, or leaf already used | `AlreadyClaimed()` |
+| Proof with no siblings, or one that does not verify | `InvalidProof()` |
 
-On success the contract sets one bit per index in a packed bitmap, stores the record and emits `DropClaimed(uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt)`. Read `isClaimed(index)` and `claimRecord(index)` for the status and the tuple `(claimant, leaf, claimedAt)`. All three fields start at zero. The timestamp fits in 64 bits because successful claims precede the fixed expiry.
+On success the contract sets one bit per index in a packed bitmap, marks the leaf used, stores the record and emits `DropClaimed(uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt)`. Read `isClaimed(index)` and `claimRecord(index)` for the status and the tuple `(claimant, leaf, claimedAt)`, and `isLeafUsed(leaf)` for a leaf. All three fields start at zero. The timestamp fits in 64 bits because successful claims precede the fixed expiry.
 
 ## After launch
 
-- The operator should confirm the chain, deployed code, owner, root and dates before publishing the address. No initialization or setter calls are needed. Check any intended proof bundle against `verifyLeaf` before distribution.
+- The operator should confirm the chain, deployed code, owner, root and dates before publishing the address. No initialization or setter calls are needed. Check every proof in the intended bundle against `verifyLeaf` before distribution, and check that each has at least one sibling. Hand each proof to its member privately: a proof is a bearer credential until it is used.
 - Plain ETH transfers are optional and accepted at any time. There is no depositor balance or refund mechanism. Avoid sending tokens. Losing access to the fixed owner can strand ETH.
 - Starting at `EXPIRES_AT`, only the owner can call `sweepAfterExpiry(to)`. Choose a payable recipient other than the zero address or the vault. OpenZeppelin `ReentrancyGuard` protects the transfer of the full native balance. A failed transfer reverts the entire sweep, so the owner can retry with a different recipient. A successful transfer emits `Swept(to, amount)`. An empty sweep makes no external call. The owner can sweep later deposits again.
 
@@ -60,8 +73,10 @@ forge test
 
 The source targets Solidity `^0.8.24`. The `solc824` profile pins exactly 0.8.24 and builds in `out-solc824/`. The default profile pins 0.8.26 to compile the launch checks, which require that exact version. Both target Shanghai with 200 optimizer runs, Yul optimization disabled and no CBOR metadata.
 
-Both builds produced the same ABI and the same 2,518-byte runtime, with Keccak-256 `0x2ee7874071e518c6753a08955038f7334e103e792f080a37b05f94806747cf56`. The creation code differs, so use the default launch artifact in `out/` consistently for CREATE2 address prediction and deployment.
+Both builds produced the same ABI and the same 2,645-byte runtime, with Keccak-256 `0x4160fd44e00b6bb0383b375f88126423e80a805e9203e949278be138b7a5011d`. The creation code differs, so use the default launch artifact in `out/` consistently for CREATE2 address prediction and deployment.
 
-The tests cover CREATE2 deployment at arbitrary timestamps, both window edges, revert order, record and event contents, bitmap isolation, failed proofs, ETH conservation, retries and owner reentrancy. No nonempty proof for the supplied root was provided. Successful claims use the real verifier with the root and an empty proof. The tests do not validate an off-chain tree or replace an independent review.
+The tests cover CREATE2 deployment at arbitrary timestamps, both window edges, revert order, record and event contents, bitmap isolation, failed proofs, rejection of the root with an empty proof, single use of a leaf across indices and senders, ETH conservation, retries and owner reentrancy.
+
+No leaf or proof for the pinned root was provided, and none can be derived from the root. No test therefore records a claim against the pinned root. On the launch bytecode the tests cover the parameters, the sweep and every rejection. Successful claims run on a copy of the built runtime placed with `vm.etch`, in which only the 32-byte root constant is replaced by the root of an eight-leaf fixture tree. One test checks that restoring the constant gives back the launch runtime byte for byte. The fixture leaves are arbitrary values and do not describe the requester's tree. The tests do not validate an off-chain tree or replace an independent review.
 
 Forge may flag the required timestamp comparisons, the bounded timestamp cast and possible reentrancy. The claim path uses only internal library calls. The sole external call is the guarded ETH transfer, and a recipient that tries to sweep again is covered by a regression test.
