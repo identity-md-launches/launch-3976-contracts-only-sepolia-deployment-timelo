@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH04",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "TimeLockMerkleDropH04 (TLMD04) records Hour 04 claims for the cee.wtf Secret Santa drop on Sepolia. Claims open at 2026-12-30T21:00:00Z and close at 2026-12-31T21:00:00Z, exclusive. Each index can be claimed once. Proofs verify the supplied leaf independently of the caller and index. The vault issues no tokens and charges no fees. The contract fixes the Merkle root, claim window and launch owner. Only that owner can sweep native ETH starting at expiry."
+}
