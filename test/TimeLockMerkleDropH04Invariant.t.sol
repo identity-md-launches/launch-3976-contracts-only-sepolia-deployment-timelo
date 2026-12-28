@@ -5,7 +5,8 @@ import {CommonBase} from "forge-std/Base.sol";
 import {StdUtils} from "forge-std/StdUtils.sol";
 import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH04 as Drop} from "../src/TimeLockMerkleDropH04.sol";
-import {OPEN, CLOSE, ROOT, OWNER} from "./helpers/DropSpec.sol";
+import {OPEN, CLOSE, OWNER} from "./helpers/DropSpec.sol";
+import {MerkleFixture} from "./helpers/MerkleFixture.sol";
 
 uint256 constant SAMPLE_COUNT = 6;
 
@@ -14,6 +15,7 @@ contract DropHandler is CommonBase, StdUtils {
         uint256 index;
         address claimant;
         uint64 claimedAt;
+        bytes32 leaf;
     }
 
     Drop private immutable drop;
@@ -21,6 +23,7 @@ contract DropHandler is CommonBase, StdUtils {
     uint256[3] public expectedBalances;
     uint256 public expectedVault;
     FirstClaim[SAMPLE_COUNT] public records;
+    mapping(bytes32 leaf => bool) public leafRecorded;
     bool public unexpectedResult;
 
     constructor(Drop vault, address[3] memory participants) {
@@ -55,20 +58,29 @@ contract DropHandler is CommonBase, StdUtils {
         }
     }
 
-    function claim(uint8 actorSeed, uint8 indexSeed, bool valid) external {
+    function claim(uint8 actorSeed, uint8 indexSeed, uint8 leafSeed, uint8 kindSeed) external {
         address actor = actors[actorSeed % actors.length];
         FirstClaim storage record = records[indexSeed % records.length];
-        bytes32 leaf = valid ? ROOT : bytes32(0);
+        uint256 leafNo = leafSeed % MerkleFixture.LEAVES;
+        bytes32 leaf = MerkleFixture.leaf(leafNo);
+        bytes32[] memory proof = MerkleFixture.proof(leafNo);
+        // Most attempts are genuine. The rest are the bare root, a changed sibling or another member's proof.
+        uint256 kind = kindSeed % 8;
+        if (kind == 0) (leaf, proof) = (MerkleFixture.root(), new bytes32[](0));
+        else if (kind == 1) proof[actorSeed % proof.length] ^= bytes32(uint256(1) << indexSeed);
+        else if (kind == 2) proof = MerkleFixture.proof((leafNo + 1) % MerkleFixture.LEAVES);
+
         bytes4 error;
         if (block.timestamp < OPEN) error = Drop.NotYetUnlocked.selector;
         else if (block.timestamp >= CLOSE) error = Drop.DropExpired.selector;
-        else if (record.claimant != address(0)) error = Drop.AlreadyClaimed.selector;
-        else if (!valid) error = Drop.InvalidProof.selector;
+        else if (record.claimant != address(0) || leafRecorded[leaf]) error = Drop.AlreadyClaimed.selector;
+        else if (kind < 3) error = Drop.InvalidProof.selector;
 
-        bytes memory data = abi.encodeCall(drop.claim, (record.index, leaf, new bytes32[](0)));
-        if (_call(actor, 0, data, error)) {
+        if (_call(actor, 0, abi.encodeCall(drop.claim, (record.index, leaf, proof)), error)) {
             record.claimant = actor;
             record.claimedAt = uint64(block.timestamp);
+            record.leaf = leaf;
+            leafRecorded[leaf] = true;
         }
     }
 
@@ -111,7 +123,8 @@ contract TimeLockMerkleDropH04InvariantTest is Test {
 
     function setUp() public {
         vm.warp(OPEN - 1);
-        drop = new Drop();
+        // The built runtime with a fixture root, so the sequences can record genuine claims.
+        drop = MerkleFixture.deploy();
         actors = [makeAddr("first"), makeAddr("second"), OWNER];
         handler = new DropHandler(drop, actors);
         targetContract(address(handler));
@@ -131,14 +144,24 @@ contract TimeLockMerkleDropH04InvariantTest is Test {
         assertFalse(handler.unexpectedResult(), "unexpected success, return value or revert");
         assertEq(drop.isWindowOpen(), block.timestamp >= OPEN && block.timestamp < CLOSE);
         for (uint256 i; i < SAMPLE_COUNT; ++i) {
-            (uint256 index, address first, uint64 when) = handler.records(i);
+            (uint256 index, address first, uint64 when, bytes32 recorded) = handler.records(i);
             (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
             bool used = first != address(0);
             assertEq(drop.isClaimed(index), used, "bitmap");
             assertEq(claimant, first, "first claimant");
-            assertEq(leaf, used ? ROOT : bytes32(0), "stored leaf");
+            assertEq(leaf, recorded, "stored leaf");
             assertEq(claimedAt, when, "original timestamp");
+            // One leaf never fills two indices.
+            for (uint256 j; used && j < i; ++j) {
+                (,, uint64 otherTime, bytes32 other) = handler.records(j);
+                assertTrue(otherTime == 0 || other != leaf, "leaf recorded twice");
+            }
         }
+        for (uint256 i; i < MerkleFixture.LEAVES; ++i) {
+            bytes32 member = MerkleFixture.leaf(i);
+            assertEq(drop.isLeafUsed(member), handler.leafRecorded(member), "leaf use");
+        }
+        assertFalse(drop.isLeafUsed(MerkleFixture.root()), "root recorded");
     }
 
     // A previous failed sweep or empty balance must never lock later deposits.
